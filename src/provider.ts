@@ -1,6 +1,6 @@
-// OpenAI-compatible provider adapter. Works for both the company relay
-// (gpt-6.1-sol via /v1) and DeepSeek (deepseek-chat), since both speak
-// the OpenAI chat-completions + tool_calls protocol.
+// OpenAI 兼容协议的 provider 适配层。公司中转（gpt-6.1-sol，走 /v1）
+// 和 DeepSeek（deepseek-chat）都说同一套 chat completions + tool_calls
+// 协议，所以共用这一份实现。
 
 import OpenAI from "openai";
 import type {
@@ -9,6 +9,23 @@ import type {
   ProviderResponse,
   ToolDefinition,
 } from "./types.js";
+
+/** 网关偶发性错误（503/429/网络超时等）值得重试一次；参数错误、认证失败不重试 */
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_RETRIES = 1; // 失败后只重试一次，避免无限重试刷爆额度或卡死
+const RETRY_DELAY_MS = 1500;
+
+function isRetryableError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (typeof status === "number") return RETRYABLE_STATUS.has(status);
+  // 网络层错误（连接被拒、超时等）没有 status，但同样值得重试一次
+  const code = (err as { code?: string })?.code;
+  return code === "ECONNRESET" || code === "ETIMEDOUT" || code === "ECONNREFUSED";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function toOpenAIMessages(messages: AgentMessage[]): OpenAI.Chat.ChatCompletionMessageParam[] {
   return messages.map((m) => {
@@ -26,7 +43,7 @@ function toOpenAIMessages(messages: AgentMessage[]): OpenAI.Chat.ChatCompletionM
         })),
       };
     }
-    // tool (role === "tool")
+    // role === "tool" 的情况
     const toolMsg = m as import("./types.js").ToolResultMessage;
     return {
       role: "tool",
@@ -60,36 +77,62 @@ export function createOpenAICompatProvider(cfg: ProviderConfig): LLMProvider {
   return {
     name: cfg.name,
     async chat(messages, tools): Promise<ProviderResponse> {
-      const resp = await client.chat.completions.create({
-        model: cfg.model,
-        messages: toOpenAIMessages(messages),
-        tools: tools.length > 0 ? toOpenAITools(tools) : undefined,
-      });
+      let lastErr: unknown;
 
-      const choice = resp.choices[0];
-      const msg = choice.message;
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        try {
+          const resp = await client.chat.completions.create({
+            model: cfg.model,
+            messages: toOpenAIMessages(messages),
+            tools: tools.length > 0 ? toOpenAITools(tools) : undefined,
+          });
 
-      const toolCalls = (msg.tool_calls ?? []).map((tc) => ({
-        id: tc.id,
-        name: tc.function.name,
-        arguments: tc.function.arguments,
-      }));
+          const choice = resp.choices[0];
+          const msg = choice.message;
 
-      let stopReason: ProviderResponse["stopReason"] = "stop";
-      if (choice.finish_reason === "tool_calls") stopReason = "tool_calls";
-      else if (choice.finish_reason === "length") stopReason = "length";
-      else if (toolCalls.length > 0) stopReason = "tool_calls";
+          const toolCalls = (msg.tool_calls ?? []).map((tc) => ({
+            id: tc.id,
+            name: tc.function.name,
+            arguments: tc.function.arguments,
+          }));
 
-      return {
-        content: msg.content ?? null,
-        toolCalls,
-        stopReason,
-      };
+          let stopReason: ProviderResponse["stopReason"] = "stop";
+          if (choice.finish_reason === "tool_calls") stopReason = "tool_calls";
+          else if (choice.finish_reason === "length") stopReason = "length";
+          else if (toolCalls.length > 0) stopReason = "tool_calls";
+
+          return {
+            content: msg.content ?? null,
+            toolCalls,
+            stopReason,
+            usage: resp.usage
+              ? {
+                  promptTokens: resp.usage.prompt_tokens,
+                  completionTokens: resp.usage.completion_tokens,
+                  totalTokens: resp.usage.total_tokens,
+                }
+              : undefined,
+          };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < MAX_RETRIES && isRetryableError(err)) {
+            console.warn(
+              `[${cfg.name}] 调用失败（可重试），${RETRY_DELAY_MS}ms 后重试一次: ${(err as Error).message}`,
+            );
+            await sleep(RETRY_DELAY_MS);
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      // 理论上不会走到这里（循环内部总会 return 或 throw），仅为类型完整性兜底
+      throw lastErr;
     },
   };
 }
 
-// Builds a provider from env vars, honoring AGENT_PROVIDER=relay|deepseek
+// 根据环境变量构造 provider，AGENT_PROVIDER=relay|deepseek 控制走哪个
 export function createProviderFromEnv(): LLMProvider {
   const which = (process.env.AGENT_PROVIDER ?? "relay").toLowerCase();
 
@@ -102,7 +145,7 @@ export function createProviderFromEnv(): LLMProvider {
     });
   }
 
-  // default: company relay
+  // 默认走公司中转
   return createOpenAICompatProvider({
     name: "relay",
     baseURL: process.env.RELAY_BASE_URL ?? "http://192.168.11.233:23000/v1",
@@ -114,7 +157,7 @@ export function createProviderFromEnv(): LLMProvider {
 function requireEnv(key: string): string {
   const v = process.env[key];
   if (!v || v.startsWith("__SET_")) {
-    throw new Error(`Missing or placeholder env var: ${key}. Set it in .env.`);
+    throw new Error(`环境变量缺失或仍是占位值: ${key}。请在 .env 里设置真实值。`);
   }
   return v;
 }

@@ -7,9 +7,9 @@ import { builtinTools } from "./tools/index.js";
 import { runAgentLoop } from "./loop.js";
 import type { AgentMessage } from "./types.js";
 
-const SYSTEM_PROMPT = `You are light_agent, a minimal coding/ops assistant.
-You have tools: read_file, write_file, run_shell. Use them when needed.
-Be concise. When a task is done, say so plainly and stop calling tools.`;
+const SYSTEM_PROMPT = `你是 light_agent，一个精简的编码/运维助手。
+你有这些工具：read_file、write_file、run_shell，需要时就调用它们。
+回答简洁。任务完成后明确说出来，不要再继续调用工具。`;
 
 async function main() {
   const provider = createProviderFromEnv();
@@ -17,8 +17,12 @@ async function main() {
 
   const messages: AgentMessage[] = [{ role: "system", content: SYSTEM_PROMPT }];
 
+  // 累计本次会话的 token 用量，方便观察成本
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+
   const rl = readline.createInterface({ input: stdin, output: stdout });
-  console.log("Type your request (Ctrl+C to exit).\n");
+  console.log("请输入你的请求（Ctrl+C 退出）。\n");
 
   let closed = false;
   rl.on("close", () => { closed = true; });
@@ -28,7 +32,7 @@ async function main() {
     try {
       userInput = await rl.question("> ");
     } catch {
-      break; // stdin closed mid-question
+      break; // stdin 被关闭，正在等待输入时触发
     }
     if (closed) break;
     if (!userInput.trim()) continue;
@@ -44,13 +48,29 @@ async function main() {
             console.log(`\n[assistant] ${ev.text}\n`);
             break;
           case "tool_call":
-            console.log(`  -> calling ${ev.name}(${ev.args})`);
+            console.log(`  -> 调用 ${ev.name}(${ev.args})`);
             break;
           case "tool_result":
-            console.log(`  <- ${ev.name} ${ev.isError ? "ERROR" : "ok"}: ${truncate(ev.result, 300)}`);
+            console.log(
+              `  <- ${ev.name} ${ev.isError ? `错误[${ev.errorKind ?? "未分类"}]` : "ok"}: ${truncate(ev.result, 300)}`,
+            );
+            break;
+          case "usage":
+            totalPromptTokens += ev.usage.promptTokens;
+            totalCompletionTokens += ev.usage.completionTokens;
+            console.log(
+              `  [tokens] 本次 prompt=${ev.usage.promptTokens} completion=${ev.usage.completionTokens}` +
+                ` | 累计 prompt=${totalPromptTokens} completion=${totalCompletionTokens}`,
+            );
             break;
           case "agent_end":
-            console.log(`[done: ${ev.reason}]`);
+            console.log(`[结束: ${ev.reason}]`);
+            break;
+          case "max_turns_reached":
+            console.log(
+              `[已达到单轮对话最大工具调用次数上限 (${ev.maxTurns})，agent 被强制停止。` +
+                `如果任务没有完成，可以换个更小的子任务重新描述一次。]`,
+            );
             break;
         }
       },
@@ -63,6 +83,6 @@ function truncate(s: string, n: number): string {
 }
 
 main().catch((err) => {
-  console.error("Fatal error:", err);
+  console.error("出现致命错误:", err);
   process.exit(1);
 });
